@@ -1,20 +1,24 @@
 # BrizLabs Micro String Lights (Home Assistant, local Bluetooth)
 
-Custom integration v0.3.0, for BrizLabs RY micro string lights over BLE via BlueZ. No cloud.
+Custom integration v0.3.1, for BrizLabs RY micro string lights over local BLE. No cloud.
 
-**Status:** v0.3.0. Automated tests use a fake device (242 tests). Behaviour was verified against real hardware by the author; scene names are provisional (see below). Unofficial, not affiliated with BrizLabs or Tuya.
+This fork of [tgmstudios/brizlabs-ha](https://github.com/tgmstudios/brizlabs-ha) fixes recovery after Bluetooth service loss. A `WriteValue` / `UnknownObject` error previously left the light marked available and subsequent commands reused its stale GATT characteristic. Failed or timed-out writes now invalidate the connection and wake the reconnect loop, which discovers fresh services. Connection checks happen under the write lock, so queued commands cannot use a client that disappeared while waiting. The integration uses Home Assistant's shared Bluetooth discovery and connection manager instead of creating its own scanner and assuming `hci0`.
+
+A command interrupted by disconnection still reports failure; it is not silently replayed after a partial write. Once the light becomes available again, retry the command. This fix recovers the integration; it does not fix crashes in the host's `bluetoothd` daemon.
+
+**Validation:** 248 automated tests against Home Assistant 2026.11.1 / Python 3.14, including stale GATT objects, reconnecting to a fresh characteristic, queued/concurrent writes, write timeouts, and unloading. The new transport has not yet been verified on physical lights. Original scene behavior and limitations are retained. Unofficial, not affiliated with BrizLabs or Tuya.
 
 ## Installation
 ### HACS (custom repository)
 Requires [HACS](https://www.hacs.dev/). This repository is **not** in the HACS default catalog, so add it manually:
 
-[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=tgmstudios&repository=brizlabs-ha&category=integration)
+[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=baileyji&repository=brizlabs-ha&category=integration)
 
 1. HACS → ⋮ (top right) → **Custom repositories**, or use the badge above.
-2. Repository: `https://github.com/tgmstudios/brizlabs-ha`, Type: **Integration**, then **Add**.
+2. Repository: `https://github.com/baileyji/brizlabs-ha`, Type: **Integration**, then **Add**.
 3. Find **BrizLabs Micro String Lights** in HACS, **Download**, and restart Home Assistant.
 4. Settings → Devices & services → **Add integration** → BrizLabs Micro String Lights.
-Requires a Bluetooth adapter reachable by BlueZ and `bleak`. Declared Home Assistant minimum (`hacs.json`) is 2026.8.2, the only version it was tested on.
+Requires Home Assistant Bluetooth discovery. This fork is tested on Home Assistant 2026.11.1. Existing BrizLabs integration entries and entity IDs are preserved when replacing the component; do not delete and re-pair working lights. If HACS already manages the upstream repository, switch its repository management to this fork so an upstream update cannot overwrite the fix.
 
 ### Manual
 Copy `custom_components/brizlabs` into your Home Assistant `config/custom_components/` directory, restart, then add the integration.
@@ -39,7 +43,7 @@ Scene names come from the app's tile labels, mapped to scene IDs by the **order 
 
 ## Known limits
 - Names may change in later versions, which would change effect names in automations.
-- Tests use a fake device and synthetic fixtures; run with `pip install pytest pytest-asyncio homeassistant bleak` then `python -m pytest`.
+- Tests use fake devices and synthetic fixtures; run with `pip install -r requirements-test.txt` then `python -m pytest tests -q -W error::RuntimeWarning`.
 
 ## License
 No license file is included and none has been chosen; visibility of this repository alone does not grant reuse rights.

@@ -6,10 +6,10 @@ import time
 import uuid
 
 import voluptuous as vol
-from bleak.backends.bluezdbus.client import BleakClientBlueZDBus
-from bleak.backends.device import BLEDevice
-from bleak.backends.bluezdbus.scanner import BleakScannerBlueZDBus
+from bleak import BleakClient
 from bleak.exc import BleakError
+from bleak_retry_connector import establish_connection
+from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 
 from . import scenes
@@ -32,7 +32,9 @@ SET_SCENE_SCHEMA = vol.Schema({
     vol.Optional("brightness"): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
     vol.Optional("direction"): vol.In(scenes.DIRECTION_OPTIONS),
 })
-SCAN_LOCK = asyncio.Lock()
+WRITE_TIMEOUT = 15
+DISCONNECT_TIMEOUT = 10
+RECONNECT_DELAY = 10
 
 
 async def async_setup(hass, config):
@@ -90,6 +92,7 @@ class BrizlabsDevice:
         self.lock = asyncio.Lock()
         self.task = None
         self.stop = asyncio.Event()
+        self.reconnect = asyncio.Event()
 
     def subscribe(self, callback):
         self.listeners.add(callback)
@@ -118,46 +121,36 @@ class BrizlabsDevice:
     async def run(self):
         while not self.stop.is_set():
             client = None
-            scanner = None
+            self.reconnect.clear()
             try:
-                path = "/org/bluez/hci0/dev_" + self.address.replace(":", "_")
-                known = BLEDevice(self.address, "RY", {"path": path, "props": {}})
-                client = BleakClientBlueZDBus(known, bluez={}, timeout=25)
-                try:
-                    await client.connect(pair=False)
-                except BleakError as exc:
-                    if "not found" not in str(exc):
-                        raise
-                    async with SCAN_LOCK:
-                        found = asyncio.Event()
-                        discovered = None
-
-                        def on_advertisement(ble_device, _advertisement):
-                            nonlocal discovered
-                            if ble_device.address.upper() == self.address:
-                                discovered = ble_device
-                                found.set()
-
-                        scanner = BleakScannerBlueZDBus(on_advertisement, None, "active", bluez={})
-                        await scanner.start()
-                        await asyncio.wait_for(found.wait(), timeout=20)
-                        client = BleakClientBlueZDBus(discovered, bluez={}, timeout=25)
-                        await client.connect(pair=False)
-                        await scanner.stop()
-                        scanner = None
+                # Use HA's shared scanner and adapter/connection-slot selection.
+                # A fabricated hci0 path can outlive a BlueZ restart.
+                known = bluetooth.async_ble_device_from_address(
+                    self.hass, self.address, connectable=True
+                )
+                if known is None:
+                    raise ConnectionError(f"BrizLabs {self.address} is not in Bluetooth discovery")
+                client = await establish_connection(
+                    BleakClient, known, self.address,
+                    disconnected_callback=self.disconnected,
+                    use_services_cache=False,
+                )
                 self.client = client
                 self.decoder = Decoder()
                 self.write_char = client.services.get_characteristic(WRITE_UUID)
                 notify_char = client.services.get_characteristic(NOTIFY_UUID)
                 if not self.write_char or not notify_char:
                     raise RuntimeError("BrizLabs GATT characteristics are missing")
-                await client.start_notify(notify_char, lambda data: self.notification(None, data), bluez={})
+                async with asyncio.timeout(WRITE_TIMEOUT):
+                    await client.start_notify(notify_char, self.notification)
+                await self.get()
+                if self.client is not client or not client.is_connected:
+                    raise ConnectionError(f"BrizLabs {self.address} disconnected during setup")
                 self.available = True
                 self.update()
-                await self.get()
-                while client.is_connected and not self.stop.is_set():
+                while client.is_connected and not self.stop.is_set() and not self.reconnect.is_set():
                     try:
-                        await asyncio.wait_for(self.stop.wait(), timeout=5)
+                        await asyncio.wait_for(self.reconnect.wait(), timeout=5)
                     except asyncio.TimeoutError:
                         pass
             except asyncio.CancelledError:
@@ -165,29 +158,35 @@ class BrizlabsDevice:
             except Exception as exc:
                 _LOGGER.warning("BrizLabs %s connection: %s", self.address, exc, exc_info=True)
             finally:
-                if scanner:
+                # Do not replace or disconnect a client mid-fragmented message.
+                async with self.lock:
+                    self.available = False
+                    self.client = None
+                    self.write_char = None
+                    self.update()
+                if client:
                     try:
-                        await scanner.stop()
+                        async with asyncio.timeout(DISCONNECT_TIMEOUT):
+                            await client.disconnect()
                     except Exception:
-                        pass
-                self.available = False
-                self.client = None
-                self.write_char = None
-                self.update()
-                if client and client.is_connected:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
+                        _LOGGER.debug("BrizLabs %s disconnect failed", self.address, exc_info=True)
             if not self.stop.is_set():
                 try:
-                    await asyncio.wait_for(self.stop.wait(), timeout=10)
+                    await asyncio.wait_for(self.stop.wait(), timeout=RECONNECT_DELAY)
                 except asyncio.TimeoutError:
                     pass
 
+    def disconnected(self, client):
+        """Invalidate only the current connection, including stale BlueZ objects."""
+        if self.client is not client:
+            return
+        self.available = False
+        self.client = None
+        self.write_char = None
+        self.reconnect.set()
+        self.update()
+
     async def send(self, properties=None):
-        if not self.client or not self.client.is_connected:
-            raise ConnectionError(f"BrizLabs {self.address} is disconnected")
         message = {
             "msgId": uuid.uuid4().hex[:16],
             "ts": int(time.time()),
@@ -195,9 +194,22 @@ class BrizlabsDevice:
             "type": "thing.property.set" if properties is not None else "thing.property.get",
         }
         async with self.lock:
-            for packet in encode(message):
-                await self.client.write_gatt_char(self.write_char, packet, response=True)
-                await asyncio.sleep(0.03)
+            client = self.client
+            write_char = self.write_char
+            if not client or not client.is_connected or write_char is None:
+                raise ConnectionError(f"BrizLabs {self.address} is disconnected")
+            try:
+                async with asyncio.timeout(WRITE_TIMEOUT):
+                    for packet in encode(message):
+                        if self.client is not client:
+                            raise ConnectionError(f"BrizLabs {self.address} disconnected during write")
+                        await client.write_gatt_char(write_char, packet, response=True)
+                        await asyncio.sleep(0.03)
+            except (BleakError, OSError, EOFError, TimeoutError, asyncio.CancelledError):
+                # is_connected can remain True after BlueZ removes a GATT object.
+                # Wake the connection loop; never reuse that client/characteristic.
+                self.disconnected(client)
+                raise
 
     async def get(self):
         await self.send()
@@ -213,8 +225,14 @@ async def async_setup_entry(hass, entry):
 
 async def async_unload_entry(hass, entry):
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not ok:
+        return False
     device = hass.data[DOMAIN].pop(entry.entry_id)
     device.stop.set()
     if device.task:
-        await device.task
+        device.task.cancel()
+        try:
+            await device.task
+        except asyncio.CancelledError:
+            pass
     return ok

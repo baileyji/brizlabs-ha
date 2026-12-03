@@ -1,0 +1,153 @@
+"""Regression tests for Bluetooth service loss and fragmented writes."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from bleak.exc import BleakDBusError
+import pytest
+
+from custom_components.brizlabs import BrizlabsDevice
+import custom_components.brizlabs as integration
+from custom_components.brizlabs.const import WRITE_UUID
+from custom_components.brizlabs.protocol import Decoder
+
+
+def connected_device(error=None):
+    device = BrizlabsDevice(SimpleNamespace(), "00:11:22:33:44:55")
+    client = SimpleNamespace(is_connected=True, write_gatt_char=AsyncMock(side_effect=error))
+    device.client = client
+    device.write_char = object()
+    device.available = True
+    return device, client
+
+
+async def test_stale_gatt_error_invalidates_connection_even_if_bluez_says_connected():
+    error = BleakDBusError("org.freedesktop.DBus.Error.UnknownObject", [
+        'Method "WriteValue" on interface "org.bluez.GattCharacteristic1" does not exist'
+    ])
+    device, client = connected_device(error)
+    changed = Mock()
+    device.subscribe(changed)
+    with pytest.raises(BleakDBusError):
+        await device.send({"switch_led": False})
+    assert not device.available
+    assert device.client is None
+    assert device.write_char is None
+    assert device.reconnect.is_set()
+    changed.assert_called()
+    client.write_gatt_char.assert_awaited_once()
+    with pytest.raises(ConnectionError):
+        await device.send({"switch_led": False})
+    client.write_gatt_char.assert_awaited_once()
+
+
+async def test_waiting_command_rechecks_connection_after_obtaining_lock():
+    device, client = connected_device()
+    await device.lock.acquire()
+    pending = asyncio.create_task(device.send({"switch_led": False}))
+    await asyncio.sleep(0)
+    device.client = None
+    device.write_char = None
+    device.lock.release()
+    with pytest.raises(ConnectionError):
+        await pending
+    client.write_gatt_char.assert_not_awaited()
+
+
+async def wait_until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+class FakeClient:
+    def __init__(self):
+        self.is_connected = True
+        self.write_char, self.notify_char = object(), object()
+        self.services = SimpleNamespace(get_characteristic=lambda uuid: (
+            self.write_char if uuid == WRITE_UUID else self.notify_char
+        ))
+        self.write_gatt_char = AsyncMock()
+        self.start_notify = AsyncMock()
+        self.disconnect = AsyncMock(side_effect=self._disconnect)
+
+    def _disconnect(self):
+        self.is_connected = False
+
+
+async def test_stale_connection_recovers_and_uses_fresh_characteristic(monkeypatch):
+    device = BrizlabsDevice(SimpleNamespace(), "00:11:22:33:44:55")
+    first, second = FakeClient(), FakeClient()
+    discovered = object()
+    lookup = Mock(return_value=discovered)
+    connect = AsyncMock(side_effect=[first, second])
+    monkeypatch.setattr(integration.bluetooth, "async_ble_device_from_address", lookup)
+    monkeypatch.setattr(integration, "establish_connection", connect)
+    monkeypatch.setattr(integration, "RECONNECT_DELAY", 0.001)
+    task = asyncio.create_task(device.run())
+    try:
+        await wait_until(lambda: device.available)
+        first.write_gatt_char.side_effect = BleakDBusError(
+            "org.freedesktop.DBus.Error.UnknownObject", ["WriteValue object disappeared"]
+        )
+        with pytest.raises(BleakDBusError):
+            await device.send({"switch_led": False})
+        # is_connected never changed: recovery must be driven by the write failure.
+        await wait_until(lambda: device.client is second and device.available)
+        first.disconnect.assert_awaited_once()
+        device.disconnected(first)  # Late callback from the old connection.
+        assert device.client is second and device.available
+        await device.send({"switch_led": False})
+        assert all(c.args[0] is second.write_char for c in second.write_gatt_char.await_args_list)
+        decoder = Decoder()
+        messages = [decoder.feed(bytes(c.args[1])) for c in second.write_gatt_char.await_args_list]
+        assert any(m and m.get("data") == {"switch_led": False} for m in messages)
+        assert connect.await_args.args[1] is discovered
+        assert connect.await_args.kwargs["use_services_cache"] is False
+        lookup.assert_called_with(device.hass, device.address, connectable=True)
+    finally:
+        device.stop.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    second.disconnect.assert_awaited_once()
+
+
+async def test_write_timeout_invalidates_stuck_connection(monkeypatch):
+    device, client = connected_device()
+    async def never_returns(*args, **kwargs):
+        await asyncio.Event().wait()
+    client.write_gatt_char.side_effect = never_returns
+    monkeypatch.setattr(integration, "WRITE_TIMEOUT", 0.01)
+    with pytest.raises(TimeoutError):
+        await device.send({"switch_led": False})
+    assert not device.available and device.client is None
+    assert device.reconnect.is_set()
+
+
+async def test_concurrent_fragmented_commands_stay_separate():
+    device, client = connected_device()
+    a = {"switch_led": True, "paint_colour_data": "0" * 70}
+    b = {"switch_led": False}
+    await asyncio.gather(device.send(a), device.send(b))
+    decoder = Decoder()
+    messages = [decoder.feed(bytes(c.args[1])) for c in client.write_gatt_char.await_args_list]
+    assert [m["data"] for m in messages if m] == [a, b]
+
+
+async def test_failed_platform_unload_preserves_running_device():
+    device, _ = connected_device()
+    task = asyncio.create_task(asyncio.Event().wait())
+    device.task = task
+    hass = SimpleNamespace(
+        data={"brizlabs": {"entry": device}},
+        config_entries=SimpleNamespace(async_unload_platforms=AsyncMock(return_value=False)),
+    )
+    try:
+        assert not await integration.async_unload_entry(hass, SimpleNamespace(entry_id="entry"))
+        assert hass.data["brizlabs"]["entry"] is device
+        assert not device.stop.is_set() and not task.cancelled()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
