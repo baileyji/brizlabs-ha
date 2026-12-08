@@ -11,7 +11,7 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/baileyji/brizlabs-ha/issues",
   "requirements": [
-    "bleak-retry-connector==4.7.1"
+    "bleak-retry-connector>=4.7.1"
   ],
   "version": "0.4.1"
 }

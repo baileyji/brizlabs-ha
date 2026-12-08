@@ -8,6 +8,18 @@ A command interrupted by disconnection still reports failure; it is not silently
 
 This version also ports the app-captured `scene_select` protocol from [upstream PR #1](https://github.com/tgmstudios/brizlabs-ha/pull/1), commit `8c11a07`, while retaining the fork's transport. The upstream capture was made on a 500-LED RY curtain; compatibility with other strings must be checked on the actual hardware. Tests cover the captured writes plus the connection-recovery regressions. The old inferred HS/palette protocol is removed. Unofficial, not affiliated with BrizLabs or Tuya.
 
+## Verified behavior in this fork
+
+On December 7, 2026, a BrizLabs micro string was physically observed using Home Assistant 2026.11.1 on a Raspberry Pi 4B:
+
+- Ordinary brightness control increased the light to 100%; an app-captured scene command at 20% then visibly dimmed it.
+- `C1 Steady On` produced steady warm white; `C2 Steady On` produced steady multicolor.
+- After installing 0.4.1, turning the light off, reloading its integration, and applying a scene with `state: on`, `brightness: 128`, and `effect: C1 Steady On` visibly restored steady warm white. HA showed about 50% brightness; that percentage was not optically measured.
+
+All 75 tests pass on Python 3.14/HA 2026.11.1 [in Linux CI](https://github.com/baileyji/brizlabs-ha/actions/runs/47982063275), including the retained reconnect tests and regressions for dimming after scene selection and state handling after failed writes. Other effects, music modes, and long-term physical reliability are not established by these checks. The reconnect loop and disconnect callback remain unchanged from 0.3.1; this physical check exercised integration reload, not a host Bluetooth crash.
+
+The manifest requires `bleak-retry-connector>=4.7.1` rather than pinning HA's shared dependency, allowing Home Assistant to select its compatible version on later upgrades. The reproducible test environment remains pinned to 4.7.1.
+
 ## Installation
 ### HACS (custom repository)
 Requires [HACS](https://www.hacs.dev/). This repository is **not** in the HACS default catalog, so add it manually:
