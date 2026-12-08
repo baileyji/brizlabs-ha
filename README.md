@@ -1,12 +1,12 @@
 # BrizLabs Micro String Lights (Home Assistant, local Bluetooth)
 
-Custom integration v0.3.1, for BrizLabs RY micro string lights over local BLE. No cloud.
+Custom integration v0.4.1, for BrizLabs RY micro string lights over local BLE. No cloud.
 
 This fork of [tgmstudios/brizlabs-ha](https://github.com/tgmstudios/brizlabs-ha) fixes recovery after Bluetooth service loss. A `WriteValue` / `UnknownObject` error previously left the light marked available and subsequent commands reused its stale GATT characteristic. Failed or timed-out writes now invalidate the connection and wake the reconnect loop, which discovers fresh services. Connection checks happen under the write lock, so queued commands cannot use a client that disappeared while waiting. The integration uses Home Assistant's shared Bluetooth discovery and connection manager instead of creating its own scanner and assuming `hci0`.
 
 A command interrupted by disconnection still reports failure; it is not silently replayed after a partial write. Once the light becomes available again, retry the command. This fix recovers the integration; it does not fix crashes in the host's `bluetoothd` daemon.
 
-**Validation:** 248 automated tests against Home Assistant 2026.11.1 / Python 3.14, including stale GATT objects, reconnecting to a fresh characteristic, queued/concurrent writes, write timeouts, and unloading. The new transport has not yet been verified on physical lights. Original scene behavior and limitations are retained. Unofficial, not affiliated with BrizLabs or Tuya.
+This version also ports the app-captured `scene_select` protocol from [upstream PR #1](https://github.com/tgmstudios/brizlabs-ha/pull/1), commit `8c11a07`, while retaining the fork's transport. The upstream capture was made on a 500-LED RY curtain; compatibility with other strings must be checked on the actual hardware. Tests cover the captured writes plus the connection-recovery regressions. The old inferred HS/palette protocol is removed. Unofficial, not affiliated with BrizLabs or Tuya.
 
 ## Installation
 ### HACS (custom repository)
@@ -23,27 +23,31 @@ Requires Home Assistant Bluetooth discovery. This fork is tested on Home Assista
 ### Manual
 Copy `custom_components/brizlabs` into your Home Assistant `config/custom_components/` directory, restart, then add the integration.
 
-HACS installs from the latest GitHub release if one exists, otherwise from the default branch. Packaging checks (HACS validation, hassfest, tests) run in GitHub Actions; the integration has not been installed through HACS on a live Home Assistant by the author.
+HACS installs from the latest GitHub release if one exists, otherwise from the default branch. Packaging checks (HACS validation, hassfest, tests) run in GitHub Actions.
+
+## What changed in v0.4.0
+v0.3 controlled scenes through `dreamlight_scene_mode` / `work_mode` payloads inferred from a related product. An HCI capture of the official app proved the actual protocol is different: scenes are a single `scene_select` string, `work_mode` is never written, and brightness, colour/white balance, and speed all ride inside `scene_select`. v0.4.0 replaces the old codec end to end. The palette and direction selects, `paint_segments`, HS colour, and the pixel-count number are removed (they belong to the old codec and the device ignores them). Light unique IDs are unchanged, so existing automations keep working.
 
 ## Entities
-- **Light** – on/off, brightness, HS colour, and an *effect* list (scenes + music modes). Choosing a scene effect sends its first captured (app default) palette and speed.
-- **Scene palette** (select) – the 15 app preset palettes (global, offered for every scene): Green gradient, Rainbow 1, Rainbow 2, Rainbow 3, Red, Green, Blue, Cyan, Purple, Orange, Purple + Orange, White + Red, Red + Green, White + Blue, White + Red + Green. Labels are descriptive (app swatches are unlabeled). Older captured palettes that are not presets (e.g. the 7-colour Rainbow) remain as extra options. If the lights show a palette that was not captured (e.g. from `set_scene`), it appears as read-only `Custom: …`; re-selecting it does nothing. Only available while a scene is active. Changing it keeps scene, speed and brightness. The entry updates only when the device reports back.
-- **Scene speed** (number, 0–100) – speed byte of the active scene; only available in scene mode.
-- **Scene direction** (select, v0.3) – `Left` / `Right`; header byte 0 of the scene payload (0 = Right, 1 = Left). Palette and speed changes preserve it. Only available in scene mode.
-- **Music mode** (select) – `Rock & Roll`, `Jazz`, `Classical`, `Energy`, `Roll`, `Pop`, `Rock`, `Kpop` (device_music 0–7, verified by ordered capture). The light effect list also still accepts `Music 0`…`Music 7` and legacy `Music` (= 7).
-- **Music sensitivity** and **Pixel count** (numbers) – shown when the device reports them.
+- **Light** – on/off, brightness, and an *effect* list: the 14 app scene tiles (`C1 Steady On`, `C2 Steady On`, `Color Mixture`, `Fade`, `C1 Breath`, `C2 Breath`, `C1 Flash`, `C2 Flash`, `Chasing-Flash 1`, `Chasing-Flash 2`, `Sequential`, `Alternating Flash`, `Slow-Glow`, `In Waves`), plus `Loop` and `Music`. Effect selection uses the captured scene command and preserves the current brightness unless another brightness is requested. Ordinary dimming retains the verified `bright_value` command and does not reselect a remembered scene. Reported `bright_value` takes precedence over a remembered scene's brightness.
+- **White mix** (number, 0–100 %) – the colour↔white balance field of the active scene (0 = full colour, 100 = full white). Available while a scene is active.
+- **Scene speed** (number, 0–4) – animation speed of the active scene; 0 is steady. Available while a scene is active.
+- **Music sensitivity** (number, 0–100) – microphone sensitivity for music mode.
+- **Music mode** (select) – `Rock & Roll`, `Jazz`, `Classical`, `Energy`, `Roll`, `Pop`, `Rock`, `Kpop` (`device_music` 0–7, verified by ordered capture). Usable whenever the device is connected; the selection is tracked locally because the device never reports `device_music` back.
 
 ## Services
-- `brizlabs.set_scene` – `address`, `effect` (scene name), `colors` (1–7 × `{hue 0-360, saturation 0-100, value 0-100}`), optional `speed` (default 50), `brightness` (1–100), `direction` (`Left`/`Right`, default Right).
-- `brizlabs.paint_segments` – colour chosen zero-based segments (`address`, `segments`, `hue`, `saturation`, `value`, `segment_count`).
+- `brizlabs.set_scene` – `address`, `effect` (scene name), optional `brightness` (0–1000), `mix` (0–1000), `speed` (0–4), and `combine` (loop sequence as concatenated scene hex ids, e.g. `2021`; defaults to all 14 scenes).
 - `brizlabs.set_properties` – send raw device properties (advanced; no validation).
 
-## Provisional names
-Scene names come from the app's tile labels, mapped to scene IDs by the **order tapped during capture**, not confirmed against documentation. Some names may be wrong (e.g. `Fall`/`Fade`/`Jump`, IDs 08/07/06); `Scene 16` had no readable label in the screenshot. Music names are verified (v0.3). Scene labels remain provisional. The 4-byte header (direction, scene id, change mode, speed) and 10-byte colour units are inferred from captures. A custom two-color scene was accepted and reported by the device; other combinations and the full 1–7 colour range remain unverified.
+## Protocol notes (`scene_select`)
+Every scene change is one `thing.property.set` carrying `scene_select`: 17 hex characters — `scene(2) brightness(4) white_mix(4) speed(2) reserved(5)`. Scene ids are `20`–`2d` for the grid and `1e` for loop; brightness and mix are 0–1000; speed is 0 for the steady scenes and 1–4 otherwise; the reserved tail is always `00000`. Loop additionally writes `scene_combine` (the hex-concatenated ids to cycle). Music mode is a bare `device_music` write; on/off is `switch_led`. The tested string reports basic power, brightness, work mode, and a numeric scene identifier, but does not return `scene_select` or `device_music`. Detailed scene settings therefore track completed writes; they may be unknown after a restart or stale after changes in another app. Brightness-only commands do not depend on that remembered scene.
 
 ## Known limits
-- Names may change in later versions, which would change effect names in automations.
-- Tests use fake devices and synthetic fixtures; run with `pip install -r requirements-test.txt` then `python -m pytest tests -q -W error::RuntimeWarning`.
+- The device accepts only one Bluetooth central at a time; the official app and Home Assistant cannot both be connected.
+- Scene names come from the app's tile labels in grid order; effect names could change if a firmware/app revision reorders the grid.
+- Tests use fake Bluetooth devices and captured command fixtures; run with `pip install -r requirements-test.txt` then `python -m pytest tests -q -W error::RuntimeWarning`.
+- Scene/mode values are tracked after complete successful writes because these controllers do not consistently report them. A reported On or remembered effect is not optical confirmation that the LEDs are lit.
+- Re-save old HA scenes without HS color/painting attributes. Use power and brightness to retain the current appearance, or select a verified effect explicitly.
 
 ## License
 No license file is included and none has been chosen; visibility of this repository alone does not grant reuse rights.

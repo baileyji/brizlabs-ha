@@ -54,6 +54,50 @@ async def test_waiting_command_rechecks_connection_after_obtaining_lock():
     client.write_gatt_char.assert_not_awaited()
 
 
+async def test_failed_scene_write_does_not_publish_requested_state():
+    device, client = connected_device(BleakDBusError(
+        "org.freedesktop.DBus.Error.UnknownObject", ["WriteValue object disappeared"]
+    ))
+    device.values = {"switch_led": False, "bright_value": 50}
+    with pytest.raises(BleakDBusError):
+        await device.send({"switch_led": True, "scene_select": "2000c803e80000000"})
+    assert device.values == {"switch_led": False, "bright_value": 50}
+    assert not device.available
+
+
+async def test_successful_music_and_scene_changes_do_not_leave_stale_effect_state():
+    from custom_components.brizlabs import scenes
+    device, _ = connected_device()
+    await device.send({"scene_select": "2000c803e80000000"})
+    assert device.values["bright_value"] == 20
+    assert scenes.effect_for_values(device.values) == "C1 Steady On"
+    await device.send({"device_music": 0})
+    assert scenes.effect_for_values(device.values) == "Music"
+    await device.send({"scene_select": "2001f403e80000000"})
+    assert device.values["bright_value"] == 50
+    assert scenes.effect_for_values(device.values) == "C1 Steady On"
+
+
+async def test_repeating_scene_after_slider_change_publishes_brightness_change():
+    device, _ = connected_device()
+    await device.send({"scene_select": "2000c803e80000000"})
+    await device.send({"bright_value": 100})
+    changed = Mock()
+    device.subscribe(changed)
+    await device.send({"scene_select": "2000c803e80000000"})
+    assert device.values["bright_value"] == 20
+    changed.assert_called_once()
+
+
+def test_valueless_ack_does_not_turn_false_power_into_truthy_dictionary():
+    from custom_components.brizlabs.protocol import encode
+    device, _ = connected_device()
+    device.values = {"switch_led": False, "bright_value": 50}
+    for packet in encode({"type": "thing.property.report", "data": {"switch_led": {"ts": 1}}}):
+        device.notification(None, packet)
+    assert device.values == {"switch_led": False, "bright_value": 50}
+
+
 async def wait_until(predicate):
     async with asyncio.timeout(3):
         while not predicate():
