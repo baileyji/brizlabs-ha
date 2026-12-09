@@ -81,7 +81,13 @@ class BrizlabsLight(LightEntity):
                 data.update(props)
         elif ATTR_BRIGHTNESS in kwargs:
             # Preserve the verified slider path without reselecting a remembered scene.
-            data["bright_value"] = max(1, min(100, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255)))
+            # Some RY controllers retain Off when switch_led precedes bright_value
+            # in the same request, despite acknowledging both requested values.
+            # Both controller variants accept brightness first, then power.
+            data = {
+                "bright_value": max(1, min(100, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))),
+                "switch_led": True,
+            }
         await self.device.send(data)
 
     async def async_turn_off(self, **kwargs):

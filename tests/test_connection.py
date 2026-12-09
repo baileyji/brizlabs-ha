@@ -9,7 +9,9 @@ import pytest
 from custom_components.brizlabs import BrizlabsDevice
 import custom_components.brizlabs as integration
 from custom_components.brizlabs.const import WRITE_UUID
+from custom_components.brizlabs.light import BrizlabsLight
 from custom_components.brizlabs.protocol import Decoder
+from tests.fakes import entry
 
 
 def connected_device(error=None):
@@ -19,6 +21,28 @@ def connected_device(error=None):
     device.write_char = object()
     device.available = True
     return device, client
+
+
+@pytest.mark.parametrize("was_on", [False, True])
+@pytest.mark.parametrize("brightness", [51, 128, 255])
+async def test_brightness_on_wire_keeps_power_after_brightness(was_on, brightness):
+    """Preserve the order verified by readback from two RY controllers.
+
+    One controller acknowledged On/brightness but read back Off/brightness
+    when power came first. Reversing the properties applied both values.
+    Dict equality alone missed this regression because it ignores key order.
+    """
+    device, client = connected_device()
+    device.values = {"switch_led": was_on, "bright_value": 50}
+    await BrizlabsLight(device, entry()).async_turn_on(brightness=brightness)
+    decoder = Decoder()
+    messages = [decoder.feed(bytes(call.args[1])) for call in client.write_gatt_char.await_args_list]
+    sent = [message for message in messages if message]
+    assert len(sent) == 1
+    assert list(sent[0]["data"].items()) == [
+        ("bright_value", round(brightness * 100 / 255)),
+        ("switch_led", True),
+    ]
 
 
 async def test_stale_gatt_error_invalidates_connection_even_if_bluez_says_connected():

@@ -1,6 +1,6 @@
 # BrizLabs Micro String Lights (Home Assistant, local Bluetooth)
 
-Custom integration v0.4.1, for BrizLabs RY micro string lights over local BLE. No cloud.
+Custom integration v0.4.2, for BrizLabs RY micro string lights over local BLE. No cloud.
 
 This fork of [tgmstudios/brizlabs-ha](https://github.com/tgmstudios/brizlabs-ha) fixes recovery after Bluetooth service loss. A `WriteValue` / `UnknownObject` error previously left the light marked available and subsequent commands reused its stale GATT characteristic. Failed or timed-out writes now invalidate the connection and wake the reconnect loop, which discovers fresh services. Connection checks happen under the write lock, so queued commands cannot use a client that disappeared while waiting. The integration uses Home Assistant's shared Bluetooth discovery and connection manager instead of creating its own scanner and assuming `hci0`.
 
@@ -10,13 +10,23 @@ This version also ports the app-captured `scene_select` protocol from [upstream 
 
 ## Verified behavior in this fork
 
+### Power and brightness order in 0.4.2
+
+A controlled comparison on December 8 found different behavior in two RY controllers. Starting from Off, a request ordered as `switch_led: true`, then `bright_value: 100` left one controller Off at brightness 100; the other became On at 100. The failing controller acknowledged both requested values, but a separate `thing.property.get` returned its actual Off state. Starting from Off and reversing the property order to `bright_value: 20`, then `switch_led: true` produced On at 20 on both controllers. The difference persisted when sending the same frames over their existing Bluetooth connections without HA scene processing. Both exposed the same GATT interface, MTU, and basic mode/settings; their firmware versions were not exposed, so a specific firmware revision has not been identified.
+
+Version 0.4.2 sends ordinary brightness-plus-On requests with **brightness before power**. It retains the `bright_value` slider path and changes neither the effect commands nor the connection/reconnect implementation. Scenes can keep their intended brightness rather than needing a power-only entry. An already-on light can mask the old ordering bug, which explains why successful slider dimming was not sufficient coverage of turning on from Off.
+
+All **81 tests pass locally** on Python 3.14/HA 2026.11.1, including six new checks of serialized property order from On and Off at three brightness levels. These check the actual encoded Bluetooth payload; ordinary Python dictionary comparisons would miss the order difference. The retained reconnect tests still pass. Physical validation through the installed 0.4.2 integration is recorded separately after deployment.
+
+### Earlier scene and reconnect checks
+
 On December 7, 2026, a BrizLabs micro string was physically observed using Home Assistant 2026.11.1 on a Raspberry Pi 4B:
 
 - Ordinary brightness control increased the light to 100%; an app-captured scene command at 20% then visibly dimmed it.
 - `C1 Steady On` produced steady warm white; `C2 Steady On` produced steady multicolor.
 - After installing 0.4.1, turning the light off, reloading its integration, and applying a scene with `state: on`, `brightness: 128`, and `effect: C1 Steady On` visibly restored steady warm white. HA showed about 50% brightness; that percentage was not optically measured.
 
-All 75 tests pass on Python 3.14/HA 2026.11.1 [in Linux CI](https://github.com/baileyji/brizlabs-ha/actions/runs/47982063275), including the retained reconnect tests and regressions for dimming after scene selection and state handling after failed writes. Other effects, music modes, and long-term physical reliability are not established by these checks. The reconnect loop and disconnect callback remain unchanged from 0.3.1; this physical check exercised integration reload, not a host Bluetooth crash.
+The 0.4.1 release's 75 tests passed on Python 3.14/HA 2026.11.1 [in Linux CI](https://github.com/baileyji/brizlabs-ha/actions/runs/47982063275), including the retained reconnect tests and regressions for dimming after scene selection and state handling after failed writes. Other effects, music modes, and long-term physical reliability are not established by these checks. The reconnect loop and disconnect callback remain unchanged from 0.3.1; this physical check exercised integration reload, not a host Bluetooth crash.
 
 The manifest requires `bleak-retry-connector>=4.7.1` rather than pinning HA's shared dependency, allowing Home Assistant to select its compatible version on later upgrades. The reproducible test environment remains pinned to 4.7.1.
 
